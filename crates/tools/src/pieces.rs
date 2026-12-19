@@ -1631,6 +1631,35 @@ impl Run {
     }
 }
 
+/// The site rules' headers for a request to `url` (#3285), on top of the stream's own: a
+/// stream's pieces often sit on another host than its page, and what yt-dlp gave the stream (the
+/// add-on's page as its Referer) can be what that host refuses. As for a file's download
+/// (#1778), a rule's header replaces the one of its name, a rule's User-Agent is the request's,
+/// and the headers MDM sets itself (a Range) are never a rule's.
+pub(crate) fn site_headers(headers: &mut HeaderMap, url: &Url) {
+    let site = crate::proc::site_settings(url);
+    let mut agent = site.user_agent;
+    for (name, value) in &site.headers {
+        if name.eq_ignore_ascii_case("user-agent") {
+            agent.get_or_insert_with(|| value.clone());
+            continue;
+        }
+        let reserved = mdm_ipc::siterules::RESERVED_HEADERS
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(name));
+        if let (false, Ok(n), Ok(v)) = (
+            reserved,
+            reqwest::header::HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            headers.insert(n, v);
+        }
+    }
+    if let Some(v) = agent.and_then(|a| HeaderValue::from_str(&a).ok()) {
+        headers.insert(reqwest::header::USER_AGENT, v);
+    }
+}
+
 /// `url` (its part `range`) asked on the connection the pieces go on: MDM's own, or the
 /// browser-like one once a piece needed it. A refusal as a program's (`refuses_programs`) is
 /// asked again the way a browser connects (#1289). The answer as it came, whatever its status;
@@ -1642,6 +1671,7 @@ async fn ask(
     what: &str,
 ) -> Result<Answer, PieceError> {
     let mut headers = run.headers.clone();
+    site_headers(&mut headers, url);
     if let Some((start, len)) = range {
         // Within a u64: every piece's part is made so ([`part`]).
         let r = format!("bytes={start}-{}", start + len.max(1) - 1);
@@ -2189,6 +2219,17 @@ mod tests {
         connections: u32,
         relisted: Option<Vec<Piece>>,
     ) -> (Ended, Vec<String>, usize) {
+        pieces_with(list, dir, connections, relisted, HeaderMap::new())
+    }
+
+    /// [`pieces_of`], each piece asked with `headers` (the stream's, as yt-dlp gave them).
+    fn pieces_with(
+        list: Vec<Piece>,
+        dir: &Path,
+        connections: u32,
+        relisted: Option<Vec<Piece>>,
+        headers: HeaderMap,
+    ) -> (Ended, Vec<String>, usize) {
         let rt = tokio::runtime::Runtime::new().unwrap();
         let asked = Arc::new(AtomicUsize::new(0));
         let relist: Relist = {
@@ -2207,7 +2248,7 @@ mod tests {
         let ended = rt.block_on(download(
             list,
             Target::Join(dir.join("v.ts"), "test".into()),
-            HeaderMap::new(),
+            headers,
             opts,
             Arc::new(Limiter::new(None)),
             CancellationToken::new(),
@@ -2216,6 +2257,109 @@ mod tests {
             None,
         ));
         (ended, shared.take_notes(), asked.load(Ordering::SeqCst))
+    }
+
+    /// #3285: a site rule's headers reach the pieces on the host it names, each replacing the
+    /// stream's of its name. Here the pieces' host refuses the page's Referer (hotlink
+    /// protection, the lab's `require_referer`), which yt-dlp gave the stream as the add-on's
+    /// page; a rule for that host sets the Referer it takes. (The pieces went out with the
+    /// stream's headers only, whatever the rules said, and the first one answered 403.)
+    #[test]
+    fn a_site_rules_headers_reach_the_pieces_of_its_host() {
+        use mdm_ipc::siterules::SiteRule;
+        let _rules = crate::proc::GLOBAL_PROXY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let lab = rt
+            .block_on(mdm_labserver::LabServer::start(Default::default()))
+            .unwrap();
+        let (list, whole) = lab_playlist(
+            &lab,
+            4,
+            "rate=4M&require_referer=https%3A%2F%2Fallowed.test%2F",
+        );
+        let port = list[0].url.port().expect("the lab's port");
+        // This lab's host only: the other tests' labs listen on other ports.
+        crate::proc::set_site_rules(&[SiteRule {
+            site: format!("127.0.0.1:{port}"),
+            headers: vec![("Referer".into(), "https://allowed.test/".into())],
+            ..SiteRule::default()
+        }]);
+        let mut page = HeaderMap::new();
+        page.insert(
+            reqwest::header::REFERER,
+            HeaderValue::from_static("https://page.test/watch"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (ended, notes, _) = pieces_with(list, dir.path(), 2, None, page);
+        crate::proc::set_site_rules(&[]);
+        assert!(matches!(ended, Ended::Done(_)), "{ended:?} {notes:?}");
+        let got = std::fs::read(dir.path().join("v.ts")).unwrap();
+        assert!(got == whole, "{} bytes {notes:?}", got.len());
+    }
+
+    /// #3285: a rule's User-Agent (its own, above a `User-Agent:` line among its headers) is
+    /// the one its host's pieces are asked with, in place of the stream's; a header MDM sets
+    /// itself (the piece's Range) is never a rule's; and a rule for another host changes
+    /// nothing: the stream's Referer, which this host wants, still reaches it.
+    #[test]
+    fn a_site_rules_user_agent_reaches_its_host_and_no_other() {
+        use mdm_ipc::siterules::SiteRule;
+        let _rules = crate::proc::GLOBAL_PROXY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let lab = rt
+            .block_on(mdm_labserver::LabServer::start(Default::default()))
+            .unwrap();
+        let (list, whole) = lab_playlist(
+            &lab,
+            3,
+            "rate=4M&require_referer=https%3A%2F%2Fpage.test%2F",
+        );
+        let port = list[0].url.port().expect("the lab's port");
+        crate::proc::set_site_rules(&[
+            SiteRule {
+                site: "elsewhere.test".into(),
+                headers: vec![("Referer".into(), "https://elsewhere.test/".into())],
+                ..SiteRule::default()
+            },
+            SiteRule {
+                site: format!("127.0.0.1:{port}"),
+                user_agent: "Rule/1".into(),
+                headers: vec![
+                    ("User-Agent".into(), "Line/1".into()),
+                    ("Range".into(), "bytes=0-0".into()),
+                ],
+                ..SiteRule::default()
+            },
+        ]);
+        let mut stream = HeaderMap::new();
+        stream.insert(
+            reqwest::header::REFERER,
+            HeaderValue::from_static("https://page.test/watch"),
+        );
+        stream.insert(
+            reqwest::header::USER_AGENT,
+            HeaderValue::from_static("Stream/1"),
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let (ended, notes, _) = pieces_with(list, dir.path(), 1, None, stream);
+        crate::proc::set_site_rules(&[]);
+        assert!(matches!(ended, Ended::Done(_)), "{ended:?} {notes:?}");
+        let got = std::fs::read(dir.path().join("v.ts")).unwrap();
+        assert!(got == whole, "{} bytes {notes:?}", got.len());
+        let asked: Vec<_> = lab
+            .log()
+            .into_iter()
+            .filter(|e| e.path.starts_with("/gen/"))
+            .collect();
+        assert_eq!(asked.len(), 3, "{asked:?}");
+        for e in &asked {
+            assert_eq!(e.user_agent.as_deref(), Some("Rule/1"), "{e:?}");
+            assert_eq!(e.range, None, "{e:?}");
+        }
     }
 
     /// #1289: a stream whose pieces sit behind a bot check that lets only browsers through (the

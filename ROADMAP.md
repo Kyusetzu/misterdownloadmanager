@@ -3846,6 +3846,10 @@ These ship in a later version, when they're ready.
   to come, and a release now checks that every language has every text of the site (a reply
   from GitHub cut off mid-way is asked again instead of failing that check)
   ([#3154](https://github.com/anefzaoui/misterdownloadmanager/issues/3154))
+- ✅ Video pieces: a site rule's headers and User-Agent reach a video's pieces and playlist on the
+  host the rule names, so a host that refuses the page's Referer takes the rule's (reported in
+  [#3285](https://github.com/anefzaoui/misterdownloadmanager/issues/3285), from
+  [#2731](https://github.com/anefzaoui/misterdownloadmanager/issues/2731))
 
 ### Bugs being looked into
 

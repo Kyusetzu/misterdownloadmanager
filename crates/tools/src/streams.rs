@@ -859,7 +859,9 @@ async fn list_pieces(
         Kind::File { .. } => return Err(Unlisted::Failed("not a stream in pieces".into())),
     };
     let failed = |e: String| Unlisted::Failed(format!("the playlist: {e}"));
-    let headers = header_map(&s.headers);
+    let mut headers = header_map(&s.headers);
+    // The playlist's host can have a site rule of its own, as its pieces' can (#3285).
+    crate::pieces::site_headers(&mut headers, &s.url);
     let client = mdm_engine::http_client(opts, &s.url).map_err(|e| failed(e.to_string()))?;
     let resp = client
         .get(s.url.clone())
@@ -1454,6 +1456,60 @@ mod tests {
         );
         assert!(!wait_until(None, &|n| said.borrow_mut().push(n), &|| false));
         assert_eq!(said.borrow().len(), 1);
+    }
+
+    /// #3285: a site rule's headers reach a stream's playlist on the host it names, as they
+    /// reach its pieces: the rule's Referer is sent in place of the page's the stream came
+    /// with, which is still what goes out when no rule names the host.
+    #[test]
+    fn a_site_rules_headers_reach_the_playlist_of_its_host() {
+        use mdm_ipc::siterules::SiteRule;
+        let _rules = crate::proc::GLOBAL_PROXY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let lab = rt
+            .block_on(mdm_labserver::LabServer::start(Default::default()))
+            .unwrap();
+        let url = Url::parse(&lab.url("/hls/720p/index.m3u8")).unwrap();
+        let rule = SiteRule {
+            site: format!("127.0.0.1:{}", url.port().expect("the lab's port")),
+            headers: vec![("Referer".into(), "https://allowed.test/".into())],
+            ..SiteRule::default()
+        };
+        let s = Stream {
+            format_id: "hls-720p".into(),
+            path: PathBuf::from("v.mp4"),
+            size: None,
+            exact: false,
+            url,
+            headers: vec![("Referer".into(), "https://page.test/watch".into())],
+            kind: Kind::Hls {
+                extra: None,
+                extra_key: None,
+            },
+            available_at: None,
+        };
+        let opts = mdm_engine::Options::default();
+        for rules in [vec![], vec![rule]] {
+            crate::proc::set_site_rules(&rules);
+            let got = rt.block_on(list_pieces(&s, &opts)).map(|(p, _)| p.len());
+            crate::proc::set_site_rules(&[]);
+            assert!(matches!(got, Ok(3)));
+        }
+        let sent: Vec<_> = lab
+            .log()
+            .into_iter()
+            .filter(|e| e.path == "/hls/720p/index.m3u8")
+            .map(|e| e.referer)
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                Some("https://page.test/watch".to_owned()),
+                Some("https://allowed.test/".to_owned())
+            ]
+        );
     }
 
     /// #3370: a playlist refused to MDM's own connection with a plain 403 (no Cloudflare header
