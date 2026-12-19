@@ -398,7 +398,7 @@ impl Reporter {
     /// connect again where the monitor's server closed the connection the dump was asked over,
     /// so the window answering again, a later crash and the app's clean close still reach the
     /// monitor (#3407). Called by the thread that asked, once the dump is done, never from a
-    /// crash handler; it waits [`AGAIN_FOR`] at most. Nothing to do where the connection was
+    /// crash handler; it waits [`AGAIN_FOR`] at most, and a monitor that doesn't answer is left alone. Nothing to do where the connection was
     /// kept, or no dump was asked.
     pub fn after_dump(&self) {
         if !self.closed.load(Ordering::Acquire) {
@@ -407,10 +407,13 @@ impl Reporter {
         let socket = crate::monitor::socket_path(std::process::id());
         let mut tries = Tries::new();
         if self.connect_until(&socket, tries.started + AGAIN_FOR, &mut tries) {
-            self.give_up(&format!(
-                "crash monitor didn't answer again after a dump: {}",
+            // The monitor is left as it is (it may be showing this very dump's report): only
+            // what comes after goes unreported.
+            tracing::warn!(
+                "crash monitor didn't answer again after a dump ({}): nothing more is reported \
+                 this session",
                 tries.error
-            ));
+            );
         }
     }
 
