@@ -207,8 +207,10 @@ pub fn monitor_main(m: MonitorArgs) -> eframe::Result {
         tracing::info!("automatic report after the window: {outcome:?}");
     }
     // The window is closed and MDM runs on: its monitor stays until it leaves, without a window.
-    while !later.is_finished() && alive(m.parent) {
-        std::thread::sleep(Duration::from_millis(500));
+    // Until `later` ends, not until MDM does: a crash's report is still being written when the
+    // crashed MDM is gone.
+    if later.join().is_err() {
+        tracing::error!("crash monitor: a later report failed");
     }
     shown
 }
@@ -1284,7 +1286,7 @@ fn fields(notes: &Notes, kind: Kind, signature: &str, what: &str) -> github::Fie
 
 #[cfg(test)]
 mod tests {
-    use super::{GlFailure, d3d_froze, gl_failure, monitor_net};
+    use super::{Event, GlFailure, d3d_froze, gl_failure, later_reports, monitor_net};
     use mdm_crash::analyze::{Analysis, Frame, Thread};
     use mdm_crash::protocol::{Freeze, Kind, Notes, Session};
     use mdm_crash::report::Made;
@@ -1332,6 +1334,38 @@ mod tests {
                 ..Default::default()
             },
         }
+    }
+
+    /// #3407: after the first report the window hears that MDM answers again, and a later crash
+    /// is written to the crashes folder before the wait for MDM's end is over, though MDM is gone
+    /// by then.
+    #[test]
+    fn a_later_crash_is_written_before_the_monitor_leaves() {
+        let data = tempfile::tempdir().unwrap();
+        let crashes = mdm_crash::monitor::crashes_dir(data.path());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (to_window, window) = std::sync::mpsc::channel();
+        tx.send(Event::Recovered).unwrap();
+        tx.send(Event::Dump {
+            // No dump there: the report is written without its stacks.
+            path: crashes.join("later-crash.dmp"),
+            kind: Kind::Crash,
+            notes: Notes::default(),
+        })
+        .unwrap();
+        tx.send(Event::Gone {
+            clean: false,
+            notes: Notes::default(),
+        })
+        .unwrap();
+        later_reports(&rx, &to_window, data.path());
+        assert!(matches!(window.try_recv(), Ok(Event::Recovered)));
+        assert!(
+            window.try_recv().is_err(),
+            "only the recovery is the window's"
+        );
+        let report = std::fs::read_to_string(crashes.join("later-crash.txt")).unwrap();
+        assert!(report.contains("MDM crashed"), "{report}");
     }
 
     const NVIDIA_GL: &str =

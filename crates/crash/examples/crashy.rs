@@ -99,7 +99,6 @@ fn main() {
                     });
                     simulate(&h);
                     // The dump is written while this thread waits for the answer: done.
-                    rep.after_dump();
                     rep.clean();
                     std::thread::sleep(Duration::from_millis(200));
                     std::process::exit(0);
@@ -129,7 +128,6 @@ fn main() {
                         step: String::new(),
                     });
                     simulate(&h);
-                    rep.after_dump();
                     // The window answers again.
                     drop(held);
                 })
@@ -227,9 +225,8 @@ fn run_monitor(m: mdm_crash::MonitorArgs) {
             let _ = failed.send(Event::ServeFailed(e));
         }
     });
-    // Leave once crashy is gone, as MDM's monitor does: on macOS the connection a dump was
-    // written for isn't seen to close (minidumper drops it without a word), and crashy's
-    // monitors stayed behind the tests.
+    // Leave once crashy is gone, even where its connection's end isn't seen: no monitor stays
+    // behind the tests.
     #[cfg(unix)]
     {
         let parent = m.parent as libc::pid_t;
@@ -244,33 +241,7 @@ fn run_monitor(m: mdm_crash::MonitorArgs) {
             });
         });
     }
-    // On Windows too: the server closes the connection it wrote a dump for, and waits for an
-    // app that lived through it to connect again (#3407); a crashed one is seen gone here first.
-    #[cfg(windows)]
-    {
-        use windows_sys::Win32::Foundation::CloseHandle;
-        use windows_sys::Win32::System::Threading::{
-            INFINITE, OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
-        };
-        let parent = m.parent;
-        std::thread::spawn(move || {
-            // SAFETY: the handle is opened here, only waited on, and closed here.
-            unsafe {
-                let process = OpenProcess(PROCESS_SYNCHRONIZE, 0, parent);
-                if !process.is_null() {
-                    WaitForSingleObject(process, INFINITE);
-                    CloseHandle(process);
-                }
-            }
-            // What the monitor wrote for it is in the queue before this.
-            std::thread::sleep(Duration::from_millis(500));
-            let _ = gone.send(Event::Gone {
-                clean: true,
-                notes: Default::default(),
-            });
-        });
-    }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(unix))]
     drop(gone);
     while let Ok(e) = rx.recv() {
         match e {
