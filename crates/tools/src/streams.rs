@@ -859,16 +859,12 @@ async fn list_pieces(
         Kind::File { .. } => return Err(Unlisted::Failed("not a stream in pieces".into())),
     };
     let failed = |e: String| Unlisted::Failed(format!("the playlist: {e}"));
-    let mut headers = header_map(&s.headers);
+    let headers = header_map(&s.headers);
     // The playlist's host can have a site rule of its own, as its pieces' can (#3285).
-    crate::pieces::site_headers(&mut headers, &s.url);
-    let client = mdm_engine::http_client(opts, &s.url).map_err(|e| failed(e.to_string()))?;
-    let resp = client
-        .get(s.url.clone())
-        .headers(headers.clone())
-        .send()
+    let resp = crate::pieces::Direct::new(opts)
+        .get(&s.url, &headers)
         .await
-        .map_err(|e| failed(e.to_string()))?;
+        .map_err(failed)?;
     let status = resp.status();
     // Ok: the playlist; Err: refused the way a site's bot check refuses a program's connection.
     let own = if status.is_success() {
@@ -948,7 +944,7 @@ async fn browser_playlist(
     let b = Connection::new(opts, &s.url, &headers).map_err(as_browser)?;
     let cancel = CancellationToken::new();
     let mut answer = b
-        .get(s.url.clone(), headers, &cancel)
+        .get(s.url.clone(), headers, crate::pieces::site_headers, &cancel)
         .await
         .map_err(as_browser)?;
     if !answer.status.is_success() {
@@ -1510,6 +1506,81 @@ mod tests {
                 Some("https://allowed.test/".to_owned())
             ]
         );
+    }
+
+    /// A site rule's headers and User-Agent are for the host it names: a playlist whose address
+    /// redirects to another host is asked there with the stream's own, on MDM's own connection
+    /// and on the browser-like one.
+    #[test]
+    fn a_site_rules_headers_stay_on_the_playlists_host_through_a_redirect() {
+        use mdm_ipc::siterules::SiteRule;
+        let _rules = crate::proc::GLOBAL_PROXY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let ways: &[&str] = if browserlike::AVAILABLE {
+            &["", "?refuse_programs=403"]
+        } else {
+            &[""]
+        };
+        for check in ways {
+            let start = || {
+                rt.block_on(mdm_labserver::LabServer::start(Default::default()))
+                    .unwrap()
+            };
+            let (from, to) = (start(), start());
+            let there = to.url(&format!("/hls/720p/index.m3u8{check}"));
+            let url = Url::parse_with_params(&from.url("/jump"), [("to", there)]).unwrap();
+            crate::proc::set_site_rules(&[SiteRule {
+                site: format!("127.0.0.1:{}", url.port().expect("the lab's port")),
+                user_agent: "Rule/1".into(),
+                headers: vec![("X-From".into(), "1".into())],
+                ..SiteRule::default()
+            }]);
+            let s = Stream {
+                format_id: "hls-720p".into(),
+                path: PathBuf::from("v.mp4"),
+                size: None,
+                exact: false,
+                url,
+                headers: vec![("User-Agent".into(), "Stream/1".into())],
+                kind: Kind::Hls {
+                    extra: None,
+                    extra_key: None,
+                },
+                available_at: None,
+            };
+            let got = rt
+                .block_on(list_pieces(&s, &mdm_engine::Options::default()))
+                .map(|(p, browser)| (p.len(), browser.is_some()));
+            crate::proc::set_site_rules(&[]);
+            assert!(
+                matches!(got, Ok((3, browser)) if browser != check.is_empty()),
+                "{check:?}"
+            );
+            rt.block_on(from.settled());
+            rt.block_on(to.settled());
+            let sent = |lab: &mdm_labserver::LabServer, path: &str| -> Vec<_> {
+                lab.log()
+                    .into_iter()
+                    .filter(|e| e.path == path)
+                    .map(|e| (e.user_agent.unwrap_or_default(), e.x_headers))
+                    .collect()
+            };
+            // Once on each connection it was asked on.
+            let times = if check.is_empty() { 1 } else { 2 };
+            let ruled = (
+                "Rule/1".to_owned(),
+                vec![("x-from".to_owned(), "1".to_owned())],
+            );
+            assert_eq!(sent(&from, "/jump"), vec![ruled; times], "{check:?}");
+            let plain = ("Stream/1".to_owned(), Vec::<(String, String)>::new());
+            assert_eq!(
+                sent(&to, "/hls/720p/index.m3u8"),
+                vec![plain; times],
+                "{check:?}"
+            );
+        }
     }
 
     /// #3370: a playlist refused to MDM's own connection with a plain 403 (no Cloudflare header
