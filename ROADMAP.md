@@ -3769,6 +3769,10 @@ These ship in the next version.
 - ✅ Android: one APK to download, the universal one for any phone or tablet (no more APK per
   processor; Google Play still gets its bundle with every processor), and the website rebuilds
   itself as soon as a release's APK is attached, so its Android button links it at once
+- ✅ Crash reports after a freeze MDM lived through: a crash, a panic or another freeze later in
+  the same session is reported again, and the report window hears when MDM answers again; the
+  crash monitor stopped listening after the first dump MDM lived through
+  ([#3407](https://github.com/anefzaoui/misterdownloadmanager/issues/3407))
 - ✅ Website: the new help guides, the **Is it safe?** page, installing on a Mac and the three comparisons translated into all 21 other languages
 - ✅ Browser add-on: **Media on this page** lists the sounds a page played from MDM's Options →
   File types → **Don't take files smaller than**, 0 included, instead of a fixed 64 KB (short
@@ -3853,6 +3857,7 @@ These ship in a later version, when they're ready.
 - 🔄 Windows builds signed through SignPath when its token is set: the programs, the installers
   and their uninstallers, in two signing requests per release, each in a job of its own before
   anything is published; in review
+- ✅ The release tool stops when the workspace version is missing, leaving dependency versions alone.
 - 🔄 Linux, what's left ([#164](https://github.com/anefzaoui/misterdownloadmanager/issues/164)):
   screen readers (Orca) reading MDM's windows; browsers installed as a Flatpak (Firefox from
   Flathub may reach MDM through the desktop, as the Snap does: to check); Vulkan as the
@@ -3955,10 +3960,6 @@ These ship in a later version, when they're ready.
   the AppImage), each with connecting the browser; which video sites work and why a video fails or
   lists a lower quality than the browser plays; downloading from Facebook and Instagram
   ([#3154](https://github.com/anefzaoui/misterdownloadmanager/issues/3154))
-- ✅ Crash reports after a freeze MDM lived through: a crash, a panic or another freeze later in
-  the same session is reported again, and the report window hears when MDM answers again; the
-  crash monitor stopped listening after the first dump MDM lived through
-  ([#3407](https://github.com/anefzaoui/misterdownloadmanager/issues/3407))
 
 ### Bugs being looked into
 
