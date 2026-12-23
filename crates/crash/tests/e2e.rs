@@ -2,8 +2,9 @@
 //! monitor writes the minidump, reads it with the example's own debug info, and the report names
 //! the function where it happened.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// crashy's program name.
@@ -101,6 +102,56 @@ fn report_env(mode: &str, late: Option<Duration>, env: &[(&str, &str)]) -> Strin
     reports_env(mode, late, env, 1).remove(0)
 }
 
+/// The program, ended and reaped however the test leaves (a failed assert too).
+struct Running(std::process::Child);
+impl Drop for Running {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// What crashy's monitor prints when it is still there long after crashy
+/// (examples/crashy.rs `LEFT_BEHIND`).
+const LEFT_BEHIND: &str = "the monitor was left behind";
+
+/// Run crashy in `mode` until both it and its monitor have ended: what they printed, and the
+/// reports the monitor left, oldest first. Both hold crashy's standard output, which ends with
+/// the last of them; a monitor that stays says so there ([`LEFT_BEHIND`]) and is ended.
+fn run_to_the_end(mode: &str, env: &[(&str, &str)]) -> (String, Vec<String>) {
+    let data = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(crashy());
+    cmd.arg(mode).arg(data.path()).stdout(Stdio::piped());
+    cmd.envs(env.iter().copied());
+    let mut child = Running(
+        cmd.spawn()
+            .expect("examples/crashy is built with the tests"),
+    );
+    let mut out = child.0.stdout.take().unwrap();
+    let (tell, told) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut printed = String::new();
+        let read = out.read_to_string(&mut printed);
+        let _ = tell.send(read.map(|_| printed));
+    });
+    // The limit is for a crashy that never ends; a monitor that doesn't is ended sooner.
+    let printed = told
+        .recv_timeout(Duration::from_secs(300))
+        .unwrap_or_else(|_| panic!("crashy {mode} never ended"))
+        .unwrap();
+    let mut txt: Vec<PathBuf> = std::fs::read_dir(data.path().join("crashes"))
+        .map(|dir| dir.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    txt.retain(|p| p.extension().is_some_and(|x| x == "txt"));
+    // Named by their time: the oldest first.
+    txt.sort();
+    let reports = txt
+        .iter()
+        .map(|t| std::fs::read_to_string(t).unwrap())
+        .collect();
+    (printed, reports)
+}
+
 /// Run crashy in `mode` and wait (up to 90 s) for `count` reports, oldest first.
 fn reports_env(
     mode: &str,
@@ -109,14 +160,6 @@ fn reports_env(
     count: usize,
 ) -> Vec<String> {
     let data = tempfile::tempdir().unwrap();
-    /// The program, ended and reaped however the test leaves (a failed assert too).
-    struct Running(std::process::Child);
-    impl Drop for Running {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
     let mut cmd = Command::new(crashy());
     cmd.arg(mode).arg(data.path());
     if let Some(late) = late {
@@ -255,6 +298,44 @@ fn freeze_then_crash(env: &[(&str, &str)]) {
     );
 }
 
+/// #3407: the monitor stays for what comes after a freeze, and still ends with the app: when it
+/// crashes later, and when it closes normally. By then every report is written.
+#[test]
+fn the_monitor_ends_with_the_app_after_a_freeze() {
+    monitor_ends(&[]);
+}
+
+fn monitor_ends(env: &[(&str, &str)]) {
+    for (mode, want) in [
+        (
+            "freeze-crash",
+            &["Signature: freeze", "Signature: crash"][..],
+        ),
+        ("freeze", &["Signature: freeze"][..]),
+    ] {
+        let (printed, reports) = run_to_the_end(mode, env);
+        assert!(!printed.contains(LEFT_BEHIND), "{mode}: {printed}");
+        assert_eq!(reports.len(), want.len(), "{mode}: {reports:#?}");
+        for signature in want {
+            assert!(
+                reports.iter().any(|r| r.contains(signature)),
+                "{mode}: no {signature:?} in {reports:#?}"
+            );
+        }
+    }
+}
+
+/// The check above finds a monitor that stays: one told to.
+#[test]
+fn a_monitor_that_stays_is_found() {
+    let env = [
+        ("CRASHY_MONITOR_STAYS", "1"),
+        ("CRASHY_LEFT_AFTER_MS", "1000"),
+    ];
+    let (printed, _) = run_to_the_end("freeze", &env);
+    assert!(printed.contains(LEFT_BEHIND), "not found: {printed:?}");
+}
+
 /// Where Windows has no Unix domain sockets (Windows 7 and 8.x, Windows 10 before 1803: #2649)
 /// the app and its monitor meet on 127.0.0.1: a crash, a panic and a freeze are reported over it
 /// as over the socket. (`MDM_TEST_CRASH_LOOPBACK=1` takes that way here; the Windows 7 build
@@ -299,4 +380,10 @@ fn a_freeze_is_reported_over_loopback() {
 #[test]
 fn a_crash_after_a_freeze_the_app_lived_through_is_reported_over_loopback() {
     freeze_then_crash(LOOPBACK);
+}
+
+#[cfg(windows)]
+#[test]
+fn the_monitor_ends_with_the_app_after_a_freeze_over_loopback() {
+    monitor_ends(LOOPBACK);
 }

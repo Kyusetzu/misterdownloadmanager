@@ -106,7 +106,8 @@ pub fn monitor_main(m: MonitorArgs) -> eframe::Result {
     let (to_window, events) = channel();
     let later = {
         let data = m.data.clone();
-        std::thread::spawn(move || later_reports(&rx, &to_window, &data))
+        let first = Last::of(kind, &notes);
+        std::thread::spawn(move || later_reports(&rx, &to_window, &data, first, note_gl_failure))
     };
 
     // The window speaks MDM's language and follows its theme. The language first: the title
@@ -179,6 +180,8 @@ pub fn monitor_main(m: MonitorArgs) -> eframe::Result {
         crate::theme::select(&crate::theme::startup_id(&settings.theme), &cc.egui_ctx);
         crate::theme::apply(&cc.egui_ctx);
         crate::theme::language_fonts(&cc.egui_ctx);
+        #[cfg(target_os = "linux")]
+        crate::unix::remember_x11_connection(cc);
         crate::theme::update(
             settings.dark_mode_support,
             settings.always_dark,
@@ -206,27 +209,79 @@ pub fn monitor_main(m: MonitorArgs) -> eframe::Result {
         let outcome = crashsend::send_after_close(&m.data, &p);
         tracing::info!("automatic report after the window: {outcome:?}");
     }
-    // The window is closed and MDM runs on: its monitor stays until it leaves, without a window.
+    // The window is closed and MDM runs on: its monitor stays until it leaves, without a window
+    // and without a trace of one (each system's `wait_without_window` says what eframe leaves).
     // Until `later` ends, not until MDM does: a crash's report is still being written when the
     // crashed MDM is gone.
-    if later.join().is_err() {
+    #[cfg(windows)]
+    let waited = crate::win32::wait_without_window(later);
+    #[cfg(unix)]
+    let waited = crate::unix::wait_without_window(later);
+    if waited.is_err() {
         tracing::error!("crash monitor: a later report failed");
     }
     shown
 }
 
-/// What the app reports after its first report, whose window is open or was closed: the window
-/// is told that MDM answers again, and a later crash, panic or freeze is written to the crashes
-/// folder for a later look, without a second window (as an exit nothing caught is). Until the
-/// app is gone. (Each was dropped unread, and nothing after a freeze MDM lived through was
-/// reported: #3407.)
-fn later_reports(events: &Receiver<Event>, window: &Sender<Event>, data: &Path) {
+/// How many freezes after a session's first report are written to the crashes folder: each is a
+/// dump and a report, and nothing clears that folder. A crash or a panic is always written.
+const LATER_FREEZES: usize = 5;
+
+/// The last problem reported, for what MDM's end after it means.
+#[derive(Clone, Copy)]
+struct Last {
+    kind: Kind,
+    /// It ends MDM by itself: a crash, or a panic on the window's thread (another thread's ends
+    /// only that thread).
+    fatal: bool,
+}
+
+impl Last {
+    fn of(kind: Kind, notes: &Notes) -> Last {
+        let fatal = match kind {
+            Kind::Crash => true,
+            Kind::Panic => notes.panic.as_ref().is_none_or(|p| p.thread == "main"),
+            Kind::Freeze | Kind::Exit => false,
+        };
+        Last { kind, fatal }
+    }
+
+    /// Whether its report already says why MDM is gone (`notes`: as MDM left): it was fatal, or
+    /// the window never answered again, and the frozen MDM was ended.
+    fn explains_the_end(self, notes: &Notes) -> bool {
+        self.fatal || (self.kind == Kind::Freeze && !notes.recovered)
+    }
+}
+
+/// What the app reports after its first report (`last`), whose window is open or was closed: the
+/// window is told that MDM answers again, and a later crash, panic or freeze is written to the
+/// crashes folder for a later look, without a second window. So is an end that none of them
+/// explains, as it is in a session without a report. Until the app is gone. (Each was dropped
+/// unread, and nothing after a freeze MDM lived through was reported: #3407.) `note` remembers a
+/// failure of the graphics driver for the next start ([`note_gl_failure`]).
+fn later_reports(
+    events: &Receiver<Event>,
+    window: &Sender<Event>,
+    data: &Path,
+    mut last: Last,
+    note: impl Fn(&Made) -> bool,
+) {
+    let (mut freezes, mut noted) = (0, false);
     loop {
         match events.recv() {
             Ok(Event::Recovered) => {
                 let _ = window.send(Event::Recovered);
             }
             Ok(Event::Dump { path, kind, notes }) => {
+                last = Last::of(kind, &notes);
+                freezes += usize::from(kind == Kind::Freeze);
+                if kind == Kind::Freeze && freezes > LATER_FREEZES {
+                    tracing::warn!("crash monitor: later freeze {freezes} isn't kept");
+                    if let Err(e) = std::fs::remove_file(&path) {
+                        tracing::warn!("crash monitor: its dump stays: {e}");
+                    }
+                    continue;
+                }
                 // The release's symbols where an earlier report fetched them; none are fetched
                 // for this one.
                 let stores: Vec<PathBuf> = notes
@@ -241,14 +296,35 @@ fn later_reports(events: &Receiver<Event>, window: &Sender<Event>, data: &Path) 
                     kind.word(),
                     made.path.display()
                 );
+                // Once: each time noted counts as one more start that failed.
+                noted = noted || note(&made);
             }
-            Ok(Event::DumpFailed { kind, error, .. }) => {
+            Ok(Event::DumpFailed { kind, notes, error }) => {
+                last = Last::of(kind, &notes);
+                freezes += usize::from(kind == Kind::Freeze);
                 tracing::error!(
                     "crash monitor: no dump of a later {} ({error})",
                     kind.word()
                 );
+                if kind == Kind::Freeze && freezes > LATER_FREEZES {
+                    continue;
+                }
+                // Without its stacks: what happened, and the log's end.
+                let made = report::make(None, kind, notes, data, &[]);
+                tracing::warn!(
+                    "crash monitor: a later {} report without a dump: {}",
+                    kind.word(),
+                    made.path.display()
+                );
             }
-            Ok(Event::Gone { .. } | Event::ServeFailed(_)) | Err(_) => return,
+            Ok(Event::Gone { clean, notes }) => {
+                if !clean && notes.session.is_some() && !last.explains_the_end(&notes) {
+                    let made = report::make(None, Kind::Exit, notes, data, &[]);
+                    tracing::warn!("MDM ended unexpectedly: {}", made.path.display());
+                }
+                return;
+            }
+            Ok(Event::ServeFailed(_)) | Err(_) => return,
         }
     }
 }
@@ -1297,9 +1373,12 @@ fn fields(notes: &Notes, kind: Kind, signature: &str, what: &str) -> github::Fie
 
 #[cfg(test)]
 mod tests {
-    use super::{DriverFailure, Event, d3d_failure, gl_failure, later_reports, monitor_net};
+    use super::{
+        DriverFailure, Event, LATER_FREEZES, Last, d3d_failure, gl_failure, later_reports,
+        monitor_net,
+    };
     use mdm_crash::analyze::{Analysis, Frame, Thread};
-    use mdm_crash::protocol::{Freeze, Kind, Notes, Session};
+    use mdm_crash::protocol::{Freeze, Kind, Notes, Panic, Session};
     use mdm_crash::report::Made;
 
     /// A report of `kind` drawn with `renderer`, its thread 7 (the crashed one, and the window
@@ -1369,7 +1448,17 @@ mod tests {
             notes: Notes::default(),
         })
         .unwrap();
-        later_reports(&rx, &to_window, data.path());
+        let freeze = Last::of(Kind::Freeze, &Notes::default());
+        let noted = std::cell::RefCell::new(Vec::new());
+        later_reports(&rx, &to_window, data.path(), freeze, |made| {
+            noted.borrow_mut().push(made.kind);
+            true
+        });
+        assert_eq!(
+            *noted.borrow(),
+            [Kind::Crash],
+            "looked at for the graphics driver's failure"
+        );
         assert!(matches!(window.try_recv(), Ok(Event::Recovered)));
         assert!(
             window.try_recv().is_err(),
@@ -1377,6 +1466,149 @@ mod tests {
         );
         let report = std::fs::read_to_string(crashes.join("later-crash.txt")).unwrap();
         assert!(report.contains("MDM crashed"), "{report}");
+    }
+
+    /// What is in the crashes folder once `events` came after a first report of `first`, and
+    /// MDM was gone: the files' names, sorted, without the time they begin with.
+    fn written_after(first: Last, events: Vec<Event>, data: &std::path::Path) -> Vec<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (to_window, _window) = std::sync::mpsc::channel();
+        events.into_iter().for_each(|e| tx.send(e).unwrap());
+        later_reports(&rx, &to_window, data, first, |_| false);
+        let mut names: Vec<String> = std::fs::read_dir(mdm_crash::monitor::crashes_dir(data))
+            .map(|dir| {
+                dir.flatten()
+                    .map(|f| f.file_name().to_string_lossy().into_owned())
+                    .map(|n| n.rsplit('-').next().unwrap_or_default().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    fn session(recovered: bool) -> Notes {
+        Notes {
+            session: Some(Session::default()),
+            recovered,
+            ..Default::default()
+        }
+    }
+
+    /// #3407: a later problem whose dump can't be written still leaves its report.
+    #[test]
+    fn a_later_crash_without_a_dump_leaves_its_report() {
+        let data = tempfile::tempdir().unwrap();
+        let events = vec![
+            Event::DumpFailed {
+                kind: Kind::Crash,
+                notes: session(true),
+                error: "the disk is full".into(),
+            },
+            Event::Gone {
+                clean: false,
+                notes: session(true),
+            },
+        ];
+        let freeze = Last::of(Kind::Freeze, &session(true));
+        assert_eq!(written_after(freeze, events, data.path()), ["crash.txt"]);
+    }
+
+    /// #3407: MDM ended by something nothing caught, after a problem it lived through, leaves an
+    /// exit's report, as it does in a session without a problem. A clean end doesn't, nor one the
+    /// last report already explains.
+    #[test]
+    fn an_unexplained_end_after_a_report_is_written() {
+        let panic = |thread: &str| Notes {
+            panic: Some(Panic {
+                thread: thread.into(),
+                ..Default::default()
+            }),
+            ..session(false)
+        };
+        let of = |kind, notes: Notes| Last::of(kind, &notes);
+        let freeze = of(Kind::Freeze, session(false));
+        for (what, first, clean, recovered, exit) in [
+            ("a freeze it lived through", freeze, false, true, true),
+            ("the same, then a normal exit", freeze, true, true, false),
+            ("ended while frozen", freeze, false, false, false),
+            (
+                "a crash",
+                of(Kind::Crash, session(true)),
+                false,
+                true,
+                false,
+            ),
+            (
+                "a panic of the window's thread",
+                of(Kind::Panic, panic("main")),
+                false,
+                false,
+                false,
+            ),
+            (
+                "a panic of another thread",
+                of(Kind::Panic, panic("worker")),
+                false,
+                false,
+                true,
+            ),
+        ] {
+            let data = tempfile::tempdir().unwrap();
+            let gone = Event::Gone {
+                clean,
+                notes: session(recovered),
+            };
+            let want: &[&str] = if exit { &["exit.txt"] } else { &[] };
+            assert_eq!(
+                written_after(first, vec![gone], data.path()),
+                want,
+                "{what}"
+            );
+        }
+    }
+
+    /// Later freezes are written up to a limit, the dumps past it removed; a crash or a panic
+    /// after them is written all the same.
+    #[test]
+    fn later_freezes_are_written_up_to_a_limit() {
+        let data = tempfile::tempdir().unwrap();
+        let crashes = mdm_crash::monitor::crashes_dir(data.path());
+        std::fs::create_dir_all(&crashes).unwrap();
+        let dump = |n: usize, kind: Kind| {
+            let path = crashes.join(format!("{n}-{}.dmp", kind.word()));
+            std::fs::write(&path, b"not a dump").unwrap();
+            Event::Dump {
+                path,
+                kind,
+                notes: session(true),
+            }
+        };
+        let mut events: Vec<Event> = (0..LATER_FREEZES + 3)
+            .map(|n| dump(n, Kind::Freeze))
+            .collect();
+        events.push(dump(90, Kind::Panic));
+        events.push(dump(91, Kind::Crash));
+        events.push(Event::Gone {
+            clean: false,
+            notes: session(true),
+        });
+        let freeze = Last::of(Kind::Freeze, &session(true));
+        let names = written_after(freeze, events, data.path());
+        let count = |name: &str| names.iter().filter(|n| *n == name).count();
+        assert_eq!(
+            (count("freeze.dmp"), count("freeze.txt")),
+            (LATER_FREEZES, LATER_FREEZES),
+            "{names:?}"
+        );
+        for one in ["panic.dmp", "panic.txt", "crash.dmp", "crash.txt"] {
+            assert_eq!(count(one), 1, "{one} in {names:?}");
+        }
+        assert_eq!(
+            names.len(),
+            2 * LATER_FREEZES + 4,
+            "nothing else: {names:?}"
+        );
     }
 
     const NVIDIA_GL: &str =
