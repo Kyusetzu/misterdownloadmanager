@@ -20,7 +20,9 @@ name: CI
 # ran everything twice), and a release tag's commit was already tested on main.
 # A change to the website or the docs alone builds nothing here (the app embeds none of it; the
 # Website workflow builds the site; tools/contributors.py feeds only the site and the release
-# notes). The app's own catalogs, i18n/*.tsv, build the app (the analyzer decides the rest).
+# notes). A push skips the run. A pull request always runs, because main takes one only with a
+# "CI passed" result: for such a change the analyzer (TEXT_ONLY in tools/ci/affected.py, the same
+# list) leaves the short jobs only. The app's own catalogs, i18n/*.tsv, build the app.
 on:
   push:
     branches: [main]
@@ -32,13 +34,6 @@ on:
       - "docs/**"
       - "**/*.md"
   pull_request:
-    paths-ignore:
-      - "website/**"
-      - "tools/website/**"
-      - "tools/contributors.py"
-      - "i18n/site/**"
-      - "docs/**"
-      - "**/*.md"
   # Actions -> CI -> Run workflow: every processor, on any branch.
   workflow_dispatch:
   # Nightly, main: everything, every system and processor, caches saved.
@@ -186,13 +181,11 @@ jobs:
 
       - name: Linux libraries
         if: runner.os == 'Linux'
-        # A slow mirror once took over 10 minutes three times in a row (#1429): each download is
-        # retried and given its own time, and the step as a whole still ends.
+        # A slow mirror is left for another within a minute or two (the script); the step as a
+        # whole still ends.
         timeout-minutes: 20
         run: |
-          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' | sudo tee /etc/apt/apt.conf.d/80-mdm-ci >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
+          bash tools/ci/apt-install.sh libgtk-3-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev cmake libclang-dev
 
       # `--workspace`, or `-p <crate>` for each crate the pull request affects (crate names only:
@@ -509,9 +502,7 @@ jobs:
         if: steps.tests.outputs.count != '0'
         timeout-minutes: 20
         run: |
-          echo 'Acquire::Retries "3"; Acquire::http::Timeout "30"; Acquire::https::Timeout "30";' | sudo tee /etc/apt/apt.conf.d/80-mdm-ci >/dev/null
-          sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
+          bash tools/ci/apt-install.sh libgtk-3-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev \
             libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev cmake libclang-dev
 
       # 10 runs within 25 minutes (a run over 5 minutes is a hang: a failure); the table of
