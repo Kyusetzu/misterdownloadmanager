@@ -175,6 +175,9 @@ pub fn monitor_main(m: MonitorArgs) -> eframe::Result {
     // What goes once the window is gone (an automatic report with its note), set by the window.
     let after_close: Arc<Mutex<Option<Payload>>> = Arc::default();
     let to_send = after_close.clone();
+    // Who gets the front back once the window is closed.
+    #[cfg(target_os = "macos")]
+    crate::unix::macos_remember_front(m.parent);
     let shown = crate::renderer::run("misterdownloadmanager-crash", &plan, options, move |cc| {
         crate::scale::start(&cc.egui_ctx, zoom);
         crate::theme::select(&crate::theme::startup_id(&settings.theme), &cc.egui_ctx);

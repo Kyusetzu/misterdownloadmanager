@@ -6278,21 +6278,116 @@ pub fn wait_without_window(later: std::thread::JoinHandle<()>) -> std::thread::R
     later.join()
 }
 
+/// The program in front before the crash monitor's report window ([`macos_remember_front`]), by its
+/// process; 0: none known.
+#[cfg(target_os = "macos")]
+static FRONT_BEFORE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
+
+/// Remember the program in front, called before the crash monitor's report window takes its place;
+/// `parent` (MDM) when macOS names none, or the monitor itself.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn macos_remember_front(parent: u32) {
+    use objc2::msg_send;
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::AnyObject;
+    use objc2_app_kit::NSWorkspace;
+
+    let front: i32 = autoreleasepool(|_| {
+        let workspace = NSWorkspace::sharedWorkspace();
+        // SAFETY: `frontmostApplication` is an NSRunningApplication or nil, alive in this pool.
+        unsafe {
+            let app: *mut AnyObject = msg_send![&*workspace, frontmostApplication];
+            if app.is_null() {
+                0
+            } else {
+                msg_send![app, processIdentifier]
+            }
+        }
+    });
+    let own = std::process::id().cast_signed();
+    let front = if front > 0 && front != own {
+        front
+    } else {
+        parent.cast_signed()
+    };
+    FRONT_BEFORE.store(front, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Ask macOS to bring the program of [`macos_remember_front`] to the front; whether it still runs.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn macos_front_back() -> bool {
+    use objc2::msg_send;
+    use objc2::rc::autoreleasepool;
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+
+    let pid = FRONT_BEFORE.load(std::sync::atomic::Ordering::Relaxed);
+    let Some(class) = AnyClass::get(c"NSRunningApplication").filter(|_| pid > 0) else {
+        return false;
+    };
+    autoreleasepool(|_| {
+        // SAFETY: on the main thread; the answer is an NSRunningApplication or nil, alive in this
+        // pool, and no option is set.
+        unsafe {
+            let app: *mut AnyObject =
+                msg_send![class, runningApplicationWithProcessIdentifier: pid];
+            if app.is_null() {
+                return false;
+            }
+            let _: Bool = msg_send![app, activateWithOptions: 0usize];
+        }
+        true
+    })
+}
+
 /// Wait for `later` (the crash monitor's thread that hears MDM) once the report window is closed:
 /// MDM's second icon leaves the Dock, the program used before comes to the front, and the system's
 /// events are still answered (else macOS calls the monitor "not responding", and it could hold up
-/// a logout). Sleeps until an event or the thread's end.
+/// a logout). Keys aren't: Cmd+Q as the window closes would end the monitor, not MDM. Sleeps until
+/// an event or the thread's end.
 #[cfg(target_os = "macos")]
 pub fn wait_without_window(later: std::thread::JoinHandle<()>) -> std::thread::Result<()> {
     use objc2::MainThreadMarker;
     use objc2::rc::autoreleasepool;
-    use objc2_app_kit::{NSApplication, NSEventMask};
+    use objc2_app_kit::{NSApplication, NSEventMask, NSEventType};
     use objc2_foundation::{NSDate, NSString};
 
     let Some(mtm) = MainThreadMarker::new() else {
         return later.join();
     };
     let app = NSApplication::sharedApplication(mtm);
+    // NSDefaultRunLoopMode's own value.
+    let mode = NSString::from_str("kCFRunLoopDefaultMode");
+    // The next event until `until`, answered.
+    let serve = |until: &NSDate| {
+        autoreleasepool(|_| {
+            let next = app.nextEventMatchingMask_untilDate_inMode_dequeue(
+                NSEventMask::Any,
+                Some(until),
+                &mode,
+                true,
+            );
+            if let Some(event) = next
+                && !matches!(event.r#type(), NSEventType::KeyDown | NSEventType::KeyUp)
+            {
+                app.sendEvent(&event);
+            }
+        });
+    };
+    // The front goes back to the program that had it, by events, and only then does the monitor
+    // hide and leave the Dock. Hiding alone leaves the choice to macOS, which kept the monitor in
+    // front, without a window: MDM got no key.
+    if app.isActive() && !macos_front_back() {
+        tracing::warn!("crash monitor: the program used before it is gone");
+    }
+    let given_up = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while app.isActive() && std::time::Instant::now() < given_up {
+        serve(&NSDate::dateWithTimeIntervalSinceNow(0.05));
+    }
+    if app.isActive() {
+        tracing::warn!("crash monitor: macOS keeps it in front");
+    }
     app.hide(None);
     macos_show_in_dock(false);
     let (tell, told) = std::sync::mpsc::channel();
@@ -6300,25 +6395,13 @@ pub fn wait_without_window(later: std::thread::JoinHandle<()>) -> std::thread::R
         let _ = tell.send(later.join());
         macos_wake_main_loop();
     });
-    // NSDefaultRunLoopMode's own value.
-    let mode = NSString::from_str("kCFRunLoopDefaultMode");
     loop {
         match told.try_recv() {
             Ok(ended) => return ended,
             Err(std::sync::mpsc::TryRecvError::Disconnected) => return Ok(()),
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
-        autoreleasepool(|_| {
-            let next = app.nextEventMatchingMask_untilDate_inMode_dequeue(
-                NSEventMask::Any,
-                Some(&NSDate::distantFuture()),
-                &mode,
-                true,
-            );
-            if let Some(event) = next {
-                app.sendEvent(&event);
-            }
-        });
+        serve(&NSDate::distantFuture());
     }
 }
 
